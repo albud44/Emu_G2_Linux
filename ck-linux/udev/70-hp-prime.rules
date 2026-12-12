@@ -1,0 +1,2 @@
+# HP Prime G1 (03f0:0441, 03f0:1541) et G2 (03f0:2441) : acces hidraw pour ck-linux et prime-emu
+KERNEL=="hidraw*", ATTRS{idVendor}=="03f0", ATTRS{idProduct}=="0441|1541|2441", MODE="0660", TAG+="uaccess"

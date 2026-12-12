@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Emu_G2_Linux's icon: the Android app's (prime_emu_apk, ic_launcher.xml),
+     a screen on a dark case; nothing drawn by HP. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="18 12 72 84">
+  <path fill="#2B2F36" d="M30,14h48a6,6 0 0 1 6,6v68a6,6 0 0 1 -6,6h-48a6,6 0 0 1 -6,-6v-68a6,6 0 0 1 6,-6z"/>
+  <path fill="#E8F0F8" d="M32,22h44v30h-44z"/>
+  <path fill="#5A6270" d="M33,60h10v6h-10zM49,60h10v6h-10zM65,60h10v6h-10zM33,72h10v6h-10zM49,72h10v6h-10zM65,72h10v6h-10zM33,84h26v4h-26zM65,84h10v4h-10z"/>
+</svg>

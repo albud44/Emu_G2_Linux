@@ -1,0 +1,35 @@
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -317,6 +317,16 @@
+             FSL_IMX6UL_GPIO5_HIGH_IRQ,
+         };
+ 
++        /*
++         * prime_emu_arm: as on the i.MX6 (fsl-imx6.c), each GPIO has an
++         * EDGE_SEL register and separate interrupts for pins 0-15 and
++         * 16-31. Without them, GPIO1_IO25 (touch) raised IRQ 98 and HP's
++         * handler on IRQ 99 never ran (2026-10-30).
++         */
++        object_property_set_bool(OBJECT(&s->gpio[i]), "has-edge-sel", true,
++                                 &error_abort);
++        object_property_set_bool(OBJECT(&s->gpio[i]), "has-upper-pin-irq",
++                                 true, &error_abort);
+         sysbus_realize(SYS_BUS_DEVICE(&s->gpio[i]), &error_abort);
+ 
+         sysbus_mmio_map(SYS_BUS_DEVICE(&s->gpio[i]), 0,
+@@ -767,7 +777,14 @@
+     qdev_connect_gpio_out(DEVICE(&s->gpio[3]), 23,
+         qdev_get_gpio_in_named(DEVICE(&s->lcdif), "prime-g2-panel", 4));
+ 
+-    if (s->lcdif.prime_g2_panel) {
++    /*
++     * prime_emu_arm: these are the G2 board's pulls and keypad, not the
++     * panel's: keep them on the hp-prime-g2 machine when the ILI9322 panel
++     * model is off (the HP firmware's display needs it off).
++     */
++    if (s->lcdif.prime_g2_panel ||
++        object_dynamic_cast(qdev_get_machine(),
++                            MACHINE_TYPE_NAME("hp-prime-g2"))) {
+         /*
+          * Board pull resistors hold the unused half of the serialized LCD
+          * bus high. HP verifies this GPIO2 pad mask during startup.

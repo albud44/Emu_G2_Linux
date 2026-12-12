@@ -1,0 +1,12 @@
+[Unit]
+Description=prime_emu_arm : peripherique USB virtuel de la G2, confie a %i
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/prime-emu-arm/gadget.sh start %i
+ExecStop=/usr/local/lib/prime-emu-arm/gadget.sh stop
+
+[Install]
+WantedBy=multi-user.target

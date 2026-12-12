@@ -1,0 +1,78 @@
+--- a/hw/arm/prime_g2_peripherals.c
++++ b/hw/arm/prime_g2_peripherals.c
+@@ -526,6 +526,8 @@
+ #define USB_ENDPTCTRL0      0x1c0
+ #define USB_EP0_RX_STALL    BIT(0)
+ #define USB_EP0_TX_STALL    BIT(16)
++/* High-speed port: what the HP driver reads, not the PSPD field */
++#define USB_PORTSC_HSP      BIT(9)
+ #define USB_STS_USBINT      BIT(0)
+ #define USB_STS_ERROR       BIT(1)
+ #define USB_STS_PORTCHANGE  BIT(2)
+@@ -550,6 +552,7 @@
+     uint32_t endptprime, endptstat, endptcomplete, endptctrl0, endptctrl1;
+     bool connected;
+     bool suspended;
++    bool high_speed;
+     bool rom_downloader;
+     uint8_t rom_control[512];
+     uint16_t rom_control_len;
+@@ -597,6 +600,11 @@
+     0x75, 8, 0x95, 64, 0x81, 2, 0xc0,
+ };
+ 
++static uint32_t prime_usb_port_attached(PrimeUSBOTGState *s)
++{
++    return BIT(0) | BIT(1) | (2u << 26) | (s->high_speed ? USB_PORTSC_HSP : 0);
++}
++
+ static void prime_usb_irq(PrimeUSBOTGState *s)
+ {
+     qemu_set_irq(s->irq, (s->usbsts & s->usbintr) != 0 ||
+@@ -1358,7 +1366,7 @@
+         qemu_set_irq(s->cable[0], 1);
+         qemu_set_irq(s->cable[1], 1);
+         s->portsc1 = (s->portsc1 & ~((3u << 26) | BIT(7))) |
+-                     BIT(0) | BIT(1) | (2u << 26);
++                     prime_usb_port_attached(s);
+         prime_usb_signal(s, USB_STS_PORTCHANGE);
+         prime_usb_reply(s, "OK");
+     } else if (!strcmp(line, "DISCONNECT")) {
+@@ -1369,7 +1377,7 @@
+         s->suspended = false;
+         qemu_set_irq(s->cable[0], 0);
+         qemu_set_irq(s->cable[1], 0);
+-        s->portsc1 &= ~(BIT(0) | BIT(1) | BIT(7));
++        s->portsc1 &= ~(BIT(0) | BIT(1) | BIT(7) | USB_PORTSC_HSP);
+         prime_usb_signal(s, USB_STS_PORTCHANGE);
+         prime_usb_reply(s, "OK");
+     } else if (!strcmp(line, "RESET")) {
+@@ -1510,8 +1518,9 @@
+     case USB_ENDPTLISTADDR: s->endptlistaddr = v & ~0x7ffu; break;
+     case USB_BURSTSIZE: s->burstsize = v; break;
+     case USB_PORTSC1:
+-        s->portsc1 = (v & ~(BIT(0) | BIT(1) | (3u << 26))) |
+-                     (s->portsc1 & (BIT(0) | BIT(1) | (3u << 26)));
++        s->portsc1 = (v & ~(BIT(0) | BIT(1) | USB_PORTSC_HSP | (3u << 26))) |
++                     (s->portsc1 & (BIT(0) | BIT(1) | USB_PORTSC_HSP |
++                                    (3u << 26)));
+         break;
+     case USB_OTGSC: s->otgsc = v & ~0x007f0000u; break;
+     case USB_USBMODE: s->usbmode = v; break;
+@@ -1559,7 +1568,7 @@
+     s->suspended = false;
+     qemu_set_irq(s->cable[0], s->connected);
+     qemu_set_irq(s->cable[1], s->connected);
+-    s->portsc1 = s->connected ? BIT(0) | BIT(1) | (2u << 26) : 0;
++    s->portsc1 = s->connected ? prime_usb_port_attached(s) : 0;
+     s->rom_control_len = s->rom_control_offset = 0;
+     s->rom_status_in = false;
+     s->input_len = 0;
+@@ -1663,6 +1672,7 @@
+ 
+ static const Property prime_usb_properties[] = {
+     DEFINE_PROP_CHR("chardev", PrimeUSBOTGState, chr),
++    DEFINE_PROP_BOOL("high-speed", PrimeUSBOTGState, high_speed, true),
+ };
+ 
+ static void prime_usb_class_init(ObjectClass *oc, const void *data)

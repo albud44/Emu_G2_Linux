@@ -1,0 +1,35 @@
+diff --git a/hw/arm/prime_g2_peripherals.c b/hw/arm/prime_g2_peripherals.c
+index 3d2da69..899450b 100644
+--- a/hw/arm/prime_g2_peripherals.c
++++ b/hw/arm/prime_g2_peripherals.c
+@@ -2813,6 +2813,10 @@ static bool prime_nand_overlay_replay(PrimeNANDState *s, Error **errp)
+     error_setg(errp,"private NAND overlay '%s' has an invalid header",
+                s->stock_overlay_path);g_free(contents);return false;
+   }
++  /* good: end of the last complete record. A torn tail (QEMU killed in the
++   * middle of an append) is cut off the file, or every later append would
++   * land behind it and never be replayed (prime_emu_apk, 2026-11-27). */
++  gsize good=offset;
+   while(offset+8<=length){
+     const uint8_t *record=(const uint8_t*)contents+offset;
+     uint8_t type=record[0];uint32_t index=ldl_le_p(record+4);int slot;
+@@ -2835,10 +2839,16 @@ static bool prime_nand_overlay_replay(PrimeNANDState *s, Error **errp)
+           s->program_counts[i]=0;s->read_counts[i]=0;
+         }
+     }else break;
++    good=offset;
++  }
++  if(good!=length){
++    qemu_log_mask(LOG_GUEST_ERROR,
++      "prime-g2-nand: torn private overlay tail in '%s': %zu bytes cut at %zu\n",
++      s->stock_overlay_path,(size_t)(length-good),(size_t)good);
++    if(truncate(s->stock_overlay_path,(off_t)good)!=0)
++      qemu_log_mask(LOG_GUEST_ERROR,"prime-g2-nand: cannot cut '%s': %s\n",
++                    s->stock_overlay_path,strerror(errno));
+   }
+-  if(offset!=length)qemu_log_mask(LOG_GUEST_ERROR,
+-    "prime-g2-nand: ignoring torn private overlay tail in '%s'\n",
+-    s->stock_overlay_path);
+   g_free(contents);return true;
+ }
+ /* OOB markers are a host/ROM exclusion policy, not device write protection.

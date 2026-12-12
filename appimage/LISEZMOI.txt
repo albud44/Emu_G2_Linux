@@ -1,0 +1,80 @@
+Emu_G2_Linux
+============
+
+Français
+--------
+La HP Prime G2 sous Linux : son vrai firmware tourne dans QEMU, dans une
+fenêtre qui reprend le clavier dessiné de l'app Android.
+
+Le firmware n'est pas fourni. Téléchargez le firmware de la HP Prime G2
+chez Moravia Consulting (hpcalcs.com), qui distribue les calculatrices HP
+sous licence de HP Inc. : le zip, ou son HPPrime_OS.img. Au premier
+lancement, la fenêtre le demande et l'installe, par le programme de mise à
+jour du firmware lui-même. Seul le firmware officiel s'installe.
+
+Les calculatrices, firmwares et réglages sont gardés dans
+~/.local/share/emu-g2-linux. Python 3 (3.7 ou plus) doit être installé.
+Sans fenêtre : Emu_G2_Linux-*.AppImage --update FICHIER.
+
+Pour la lancer : rendez le fichier exécutable (Propriétés > Permissions, ou
+chmod +x), puis double-cliquez dessus. Il faut un PC 64 bits (x86_64) et une
+distribution de 2020 ou après. Essayée avec le firmware 2026-09-09 ; avec
+une autre version, la calculatrice peut occuper un cœur entier du PC.
+
+Le lien USB branche la calculatrice au PC comme une vraie G2 :
+- un fichier déposé sur la fenêtre (programme, note, application, zip) part
+  dans la calculatrice ;
+- une vraie G2 branchée au PC et l'émulateur s'échangent programmes, notes,
+  listes, matrices et applications par leur touche Envoi, dans les deux sens.
+  Laissez l'émulateur ouvert pendant l'envoi ; un objet du même nom peut être
+  remplacé. Si rien n'arrive : ~/.local/share/emu-g2-linux/recoit.log.
+Il est proposé au premier lancement (Emu_G2_Linux-*.AppImage --install plus
+tard, --uninstall pour l'enlever) ; il demande le mot de passe
+administrateur, systemd et le module dummy_hcd du noyau.
+
+Licence : GNU GPL version 3 ou ultérieure (LICENSE), Copyright (C) 2026
+Albud44, sans aucune garantie. QEMU et le modèle hp-prime-g2 de Lefony-OS :
+GPL-2.0-or-later (QEMU-COPYING) ; fichiers de Lefony-OS : lefony/ ;
+bibliothèques liées (GLib, glibc, SDL, FreeType...) : notices/. Les sources complètes sont dans l'archive Emu_G2_Linux-*-source.tar.xz diffusée
+avec cette AppImage. HP et HP Prime sont des marques de HP Inc., utilisées
+par Moravia Consulting sous licence de HP Inc. ; Emu_G2_Linux n'a aucun
+lien avec HP Inc. ni avec Moravia.
+
+English
+-------
+The HP Prime G2 on Linux: its own firmware runs in QEMU, in a window that
+takes the drawn keyboard of the Android app.
+
+The firmware is not included. Download the HP Prime G2 firmware from
+Moravia Consulting (hpcalcs.com), which distributes HP calculators under
+license from HP Inc.: the zip, or its HPPrime_OS.img. On the first run, the
+window asks for it and installs it, through the firmware's own update
+program. Only the official firmware installs.
+
+Calculators, firmwares and settings are kept in ~/.local/share/emu-g2-linux.
+Python 3 (3.7 or later) must be installed. Without a window:
+Emu_G2_Linux-*.AppImage --update FILE.
+
+To start it: make the file executable (Properties > Permissions, or
+chmod +x), then double-click it. It needs a 64-bit PC (x86_64) and a
+distribution from 2020 or later. Tried with firmware 2026-09-09; with
+another version, the calculator may keep one core of the PC busy.
+
+The USB link plugs the calculator into the PC as a real G2:
+- a file dropped on the window (program, note, application, zip) goes to
+  the calculator;
+- a real G2 plugged into the PC and the emulator exchange programs, notes,
+  lists, matrices and applications with their Send key, both ways. Keep the
+  emulator open while sending; an object of the same name may be replaced.
+  If nothing arrives: ~/.local/share/emu-g2-linux/recoit.log.
+It is offered on the first run (Emu_G2_Linux-*.AppImage --install later,
+--uninstall to remove it); it needs the administrator password, systemd and
+the kernel's dummy_hcd module.
+
+License: GNU GPL version 3 or later (LICENSE), Copyright (C) 2026 Albud44,
+without any warranty. QEMU and Lefony-OS's hp-prime-g2 machine:
+GPL-2.0-or-later (QEMU-COPYING); Lefony-OS's files: lefony/; the libraries
+linked in (GLib, glibc, SDL, FreeType...): notices/. The complete sources are in the Emu_G2_Linux-*-source.tar.xz archive distributed with
+this AppImage. HP and HP Prime are trademarks of HP Inc., used by Moravia
+Consulting under license from HP Inc.; Emu_G2_Linux is not affiliated
+with HP Inc. or Moravia.

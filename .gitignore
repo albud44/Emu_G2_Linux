@@ -1,0 +1,6 @@
+# Tout ce qui vient du firmware HP ou en derive (images, fixture, projets
+# Ghidra, traces, captures d'ecran), et l'arbre QEMU compile.
+# prive est un lien vers ~/.local/share/Emu_G2_Linux (hors Nextcloud) :
+# sans barre finale, pour que git ignore le lien comme le dossier.
+/prive
+__pycache__/

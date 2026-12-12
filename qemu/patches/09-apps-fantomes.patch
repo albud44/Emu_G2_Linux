@@ -1,0 +1,164 @@
+diff --git a/hw/arm/prime_g2_peripherals.c b/hw/arm/prime_g2_peripherals.c
+--- a/hw/arm/prime_g2_peripherals.c
++++ b/hw/arm/prime_g2_peripherals.c
+@@ -3891,6 +3891,150 @@
+ static const MemoryRegionOps prime_gpmi_ops={.read=prime_gpmi_read,.write=prime_gpmi_write,.endianness=DEVICE_LITTLE_ENDIAN,.valid={.min_access_size=4,.max_access_size=4}};
+ static const MemoryRegionOps prime_bch_ops={.read=prime_bch_read,.write=prime_bch_write,.endianness=DEVICE_LITTLE_ENDIAN,.valid={.min_access_size=4,.max_access_size=4}};
+ static const MemoryRegionOps prime_apbh_ops={.read=prime_apbh_read,.write=prime_apbh_write,.endianness=DEVICE_LITTLE_ENDIAN,.valid={.min_access_size=4,.max_access_size=4}};
++/* Apps fantomes (correctif 09, 2026-11-30). Le firmware HP efface les
++ * fichiers d'une app supprimee mais laisse son dossier data/<nom>.hpappdir,
++ * vide ; au demarrage suivant il y recree une app Function par defaut (le
++ * « fantome », defaut connu de la G2 ; remede manuel : sauvegarde puis
++ * restauration). A chaque reset, avant que le firmware monte la NAND, un tel
++ * dossier est supprime comme YAFFS2 le fait lui-meme : son en-tete reecrit
++ * (parent 4, nom « deleted », reduction) dans un bloc libre, au numero de
++ * sequence suivant, apres effacement du checkpoint (le montage refait alors
++ * un balayage complet). YAFFS2 de HP : etiquettes gros-boutistes dans 36
++ * octets de metadonnees, BCH t=4 sur GF(2^13), 4 mots de 512 octets, systeme
++ * de fichiers a partir du bloc 392. Rien n'est ecrit sans dossier vide, sur
++ * une NAND a capture de base, ni si une page lue ne se recode pas a
++ * l'identique. */
++#define PRIME_YAFFS_FIRST_BLOCK 392u
++#define PRIME_YAFFS_META 36u
++#define PRIME_YAFFS_SEQ_LO 0x1000u
++#define PRIME_YAFFS_SEQ_HI 0xefffff00u
++#define PRIME_YAFFS_SEQ_CKPT 0x21u
++#define PRIME_YAFFS_DELETED 4u
++#define PRIME_YAFFS_MAX_GHOSTS 64u
++
++typedef struct { uint32_t seq, page, type, parent, children; char name[257]; } PrimeYaffsHead;
++
++static const uint8_t *prime_yaffs_page(PrimeNANDState *s, uint32_t page)
++{
++  int slot=prime_nand_find(s,page,false);
++  return slot<0?NULL:&s->page_data[(size_t)slot*PRIME_NAND_PAGE_BYTES];
++}
++
++/* yaffs_ecc_calc_other : parites de colonne et de ligne des 16 octets
++ * d'etiquettes, rangees en petit-boutiste comme le firmware les ecrit. */
++static void prime_yaffs_tags_ecc(const uint8_t *tags, uint8_t *ecc)
++{
++  unsigned i,k,col=0,line=0,prime=0;
++  for(i=0;i<16;i++){
++    unsigned v=tags[i],b[8],t;
++    for(k=0;k<8;k++)b[k]=(v>>k)&1;
++    t=(b[0]^b[1]^b[2]^b[3]^b[4]^b[5]^b[6]^b[7])|
++      ((b[0]^b[2]^b[4]^b[6])<<2)|((b[1]^b[3]^b[5]^b[7])<<3)|
++      ((b[0]^b[1]^b[4]^b[5])<<4)|((b[2]^b[3]^b[6]^b[7])<<5)|
++      ((b[0]^b[1]^b[2]^b[3])<<6)|((b[4]^b[5]^b[6]^b[7])<<7);
++    col^=t;
++    if(t&1){line^=i;prime^=~i;}
++  }
++  memset(ecc,0,12);ecc[0]=(col>>2)&0x3f;stl_le_p(ecc+4,line);stl_le_p(ecc+8,prime);
++}
++
++/* Page physique -> (metadonnees, 2048 octets) par le BCH du modele ; faux si
++ * illisible, corrigee, ou si elle ne se recode pas octet pour octet. */
++static bool prime_yaffs_decode(PrimeNANDState *s, const uint8_t *page,
++                               uint8_t *payload, uint8_t *aux)
++{
++  memcpy(s->page_cache,page,PRIME_NAND_PAGE_BYTES);
++  if(!prime_nand_bch_transfer(s,false,payload,aux)||s->uncorrectable||
++     s->corrected_bits)return false;
++  if(!prime_nand_bch_transfer(s,true,payload,aux))return false;
++  return !memcmp(s->page_cache,page,PRIME_NAND_PAGE_BYTES);
++}
++
++static void prime_nand_ghosts(PrimeNANDState *s)
++{
++  GHashTable *heads;GHashTableIter it;gpointer key,value;
++  PrimeYaffsHead *h,*ghosts[PRIME_YAFFS_MAX_GHOSTS];
++  uint8_t used[PRIME_NAND_BLOCKS/8]={0},ckpt[PRIME_NAND_BLOCKS/8]={0};
++  uint8_t payload[2048],aux[64];
++  uint32_t page,seqmax=0,data_dir=0,ndata=0,nghosts=0,block,free_block=0,i;
++  uint32_t saved[4];
++  if(!s->initialized||!s->physical_pages||!s->stock_overlay_path||s->stock_nand)return;
++  heads=g_hash_table_new_full(g_direct_hash,g_direct_equal,NULL,g_free);
++  for(page=PRIME_YAFFS_FIRST_BLOCK*64;page<PRIME_NAND_TOTAL_PAGES;page++){
++    const uint8_t *p=prime_yaffs_page(s,page);uint32_t seq,oid,cid;
++    if(!p)continue;
++    block=page/64;used[block/8]|=1u<<(block&7);
++    seq=ldl_be_p(p);oid=ldl_be_p(p+4);cid=ldl_be_p(p+8);
++    if(seq==PRIME_YAFFS_SEQ_CKPT){ckpt[block/8]|=1u<<(block&7);continue;}
++    if(seq<PRIME_YAFFS_SEQ_LO||seq>PRIME_YAFFS_SEQ_HI)continue;
++    if(seq>seqmax)seqmax=seq;
++    if(!(cid&0x80000000u)&&cid)continue;       /* donnees, pas un en-tete */
++    oid&=0x0fffffffu;
++    h=g_hash_table_lookup(heads,GUINT_TO_POINTER(oid));
++    if(h&&(seq<h->seq||(seq==h->seq&&page<h->page)))continue;
++    if(!h){h=g_new0(PrimeYaffsHead,1);g_hash_table_insert(heads,GUINT_TO_POINTER(oid),h);}
++    /* le premier mot de code est aligne : type, parent, nom */
++    h->seq=seq;h->page=page;
++    h->type=ldl_be_p(p+PRIME_YAFFS_META);h->parent=ldl_be_p(p+PRIME_YAFFS_META+4);
++    memcpy(h->name,p+PRIME_YAFFS_META+10,256);h->name[256]=0;
++  }
++  g_hash_table_iter_init(&it,heads);
++  while(g_hash_table_iter_next(&it,&key,&value)){
++    h=value;
++    if(h->type==3&&h->parent==1&&!strcmp(h->name,"data")){data_dir=GPOINTER_TO_UINT(key);ndata++;}
++    PrimeYaffsHead *parent=g_hash_table_lookup(heads,GUINT_TO_POINTER(h->parent));
++    if(parent&&h->parent!=GPOINTER_TO_UINT(key))parent->children++;
++  }
++  if(ndata!=1||!seqmax||seqmax>=PRIME_YAFFS_SEQ_HI)goto done;
++  g_hash_table_iter_init(&it,heads);
++  while(g_hash_table_iter_next(&it,&key,&value)){
++    size_t n;h=value;n=strlen(h->name);
++    if(h->type==3&&h->parent==data_dir&&!h->children&&n>9&&
++       !strcmp(h->name+n-9,".hpappdir")&&nghosts<PRIME_YAFFS_MAX_GHOSTS){
++      h->children=GPOINTER_TO_UINT(key);          /* son numero d'objet */
++      ghosts[nghosts++]=h;
++    }
++  }
++  if(!nghosts)goto done;
++  for(block=PRIME_YAFFS_FIRST_BLOCK;block<PRIME_NAND_BLOCKS;block++)
++    if(!(used[block/8]&(1u<<(block&7)))&&!prime_nand_defective(s,block*64)){free_block=block;break;}
++  if(!free_block)goto done;
++  saved[0]=s->bch_regs[8];saved[1]=s->bch_regs[9];saved[2]=s->bch_regs[2];saved[3]=s->bch_regs[1];
++  /* la mise en page de HP : 36 octets de metadonnees, 4 x 512, t=4, GF(2^13) */
++  s->bch_regs[8]=(3u<<24)|(PRIME_YAFFS_META<<16)|(2u<<11)|128u;
++  s->bch_regs[9]=(2112u<<16)|(2u<<11)|128u;s->bch_regs[2]=0;
++  for(i=0;i<nghosts;i++)
++    if(!prime_yaffs_decode(s,prime_yaffs_page(s,ghosts[i]->page),payload,aux)){
++      qemu_log("prime-g2-nand: dossier vide %s : page %u illisible, rien n'est ecrit\n",
++               ghosts[i]->name,ghosts[i]->page);
++      goto restore;
++    }
++  for(block=PRIME_YAFFS_FIRST_BLOCK;block<PRIME_NAND_BLOCKS;block++)
++    if(ckpt[block/8]&(1u<<(block&7))){s->page=block*64;prime_nand_erase_block(s);}
++  for(i=0;i<nghosts;i++){
++    h=ghosts[i];
++    prime_yaffs_decode(s,prime_yaffs_page(s,h->page),payload,aux);
++    stl_be_p(payload+4,PRIME_YAFFS_DELETED);
++    memset(payload+10,0,256);memcpy(payload+10,"deleted",7);
++    stl_be_p(payload+0x1fc,1);                       /* is_shrink */
++    memset(aux,0xff,sizeof(aux));
++    stl_be_p(aux,seqmax+1);stl_be_p(aux+4,0x30000000u|h->children);
++    stl_be_p(aux+8,0xc0000000u|PRIME_YAFFS_DELETED);stl_be_p(aux+12,0);
++    prime_yaffs_tags_ecc(aux,aux+16);
++    if(!prime_nand_bch_transfer(s,true,payload,aux))break;
++    s->page=free_block*64+i;
++    qemu_log("prime-g2-nand: app fantome evitee : dossier vide %s (objet %#x) "
++             "supprime, page %u, sequence %#x\n",h->name,h->children,s->page,seqmax+1);
++    if(!prime_nand_program_page(s))break;
++  }
++restore:
++  s->bch_regs[8]=saved[0];s->bch_regs[9]=saved[1];s->bch_regs[2]=saved[2];s->bch_regs[1]=saved[3];
++  s->bch_regs[0x17]=0;s->page=0;s->corrected_bits=0;s->uncorrectable=false;
++  memset(s->page_cache,0xff,sizeof(s->page_cache));s->page_cache_valid=false;
++done:
++  g_hash_table_destroy(heads);
++}
++
+ static void prime_nand_reset(DeviceState *dev)
+ { PrimeNANDState*s=PRIME_NAND(dev);memset(s->gpmi_regs,0,sizeof(s->gpmi_regs));memset(s->bch_regs,0,sizeof(s->bch_regs));
+   prime_gpmi_update_irq(s);
+@@ -3917,7 +4061,8 @@
+    memset(s->erase_counts,0,sizeof(s->erase_counts));s->initialized=true;}
+   /* Initial functional profile; software reconfigures these registers. */
+   s->bch_regs[8]=(3u<<24)|(10u<<16)|(1u<<11)|128u;
+-  s->bch_regs[9]=(2112u<<16)|(1u<<11)|128u; }
++  s->bch_regs[9]=(2112u<<16)|(1u<<11)|128u;
++  prime_nand_ghosts(s); }
+ 
+ static uint16_t prime_nand_onfi_crc(const uint8_t *data)
+ {

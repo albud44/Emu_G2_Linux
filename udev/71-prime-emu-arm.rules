@@ -1,0 +1,9 @@
+# prime_emu_arm : le pont USB (scripts/pont-usb.py) relaie la G2 de la VM
+# par le gadget HID du peripherique USB virtuel (systeme/gadget.sh).
+# Installe par systeme/installer.sh. Decision de l'utilisateur du
+# 2026-10-30.
+#
+# /dev/hidg* (cote peripherique) pour l'utilisateur de la session. Cote PC,
+# la G2 virtuelle est un vrai peripherique USB : 70-hp-prime.rules de
+# Driver_usb_hp_prime donne deja l'acces a son hidraw.
+KERNEL=="hidg*", MODE="0660", TAG+="uaccess"

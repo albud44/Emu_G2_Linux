@@ -1,0 +1,276 @@
+--- a/hw/arm/prime_g2_peripherals.c
++++ b/hw/arm/prime_g2_peripherals.c
+@@ -28,6 +28,7 @@
+ #include "qemu/module.h"
+ #include "qemu/timer.h"
+ #include "qom/object.h"
++#include "ui/input.h"
+ 
+ /* MMDC DDR3 command lifecycle -------------------------------------------
+  * Nominal CS0 initialization state, not PHY calibration/electrical timing.
+@@ -1889,6 +1890,11 @@
+     uint16_t end_x, end_y;
+     uint8_t move_step, move_steps;
+     QEMUTimer *move_timer;
++    /* prime_emu_arm: live contacts from the host, 0 the mouse or touch
++     * slot 0, 1 touch slot 1 */
++    bool host_down[2], host_linear, host_changed, host_unread;
++    uint16_t host_x[2], host_y[2];
++    QEMUTimer *host_timer;
+ };
+ 
+ static uint16_t prime_ilitek_raw_x(uint16_t x, uint16_t y)
+@@ -1916,7 +1922,30 @@
+ 
+     memset(s->packet, 0, sizeof(s->packet));
+     s->packet[0] = 0x5a;
+-    if (s->touching) {
++    /* prime_emu_arm: HP reads two contacts and treats 0xfff as absent; a
++     * zeroed second contact was a second finger at (0, 0). */
++    memset(&s->packet[5], 0xff, 4);
++    if (s->host_linear) {
++        /* prime_emu_arm: the host's contacts. HP decodes x = raw * 320 /
++         * 2048 and y = raw * 239 / 2048 with no calibration (0x803a3540);
++         * the mapping below leaves only (18, 21)-(302, 216) reachable, not
++         * the menu bar. Send the exact inverse. */
++        for (i = 0; i < 2; i++) {
++            uint8_t *c = &s->packet[1 + 4 * i];
++            uint16_t raw_x, raw_y;
++
++            if (!s->host_down[i]) {
++                memset(c, 0xff, 4);
++                continue;
++            }
++            raw_x = MIN((s->host_x[i] * 2048 + 319) / 320, 0xffe);
++            raw_y = MIN((s->host_y[i] * 2048 + 238) / 239, 0xffe);
++            c[0] = ((raw_x >> 8) << 4) | (raw_y >> 8);
++            c[1] = raw_x;
++            c[2] = raw_y;
++            c[3] = 0;
++        }
++    } else if (s->touching) {
+         int32_t dx = (int32_t)s->end_x - s->start_x;
+         int32_t dy = (int32_t)s->end_y - s->start_y;
+         uint16_t divisor = MAX(1, s->move_steps);
+@@ -1940,6 +1969,7 @@
+ 
+ static void prime_ilitek_begin_swipe(PrimeIlitekState *s)
+ {
++    s->host_linear = false;
+     s->move_step = 0;
+     s->move_steps = (s->start_x != s->end_x || s->start_y != s->end_y) ? 8 : 0;
+     s->step_delay_ms = MAX(1, s->release_delay_ms / (s->move_steps + 1));
+@@ -2019,6 +2049,7 @@
+     } else if (event == I2C_START_RECV) {
+         /* Reading the pending report acknowledges the active-high IRQ. */
+         qemu_set_irq(s->irq, 0);
++        s->host_unread = false;
+         s->read_index = 0;
+         prime_ilitek_prepare_reply(s);
+         s->command = 0;
+@@ -2052,6 +2083,188 @@
+     return s->read_index < s->reply_len ? s->reply[s->read_index++] : 0xff;
+ }
+ 
++/* prime_emu_arm: the window's keyboard and mouse -----------------------
++ * Host keys close switches of the matrix through the KPP's VM ingress (the
++ * GPIO2 scan sees the same switches); F12 is ON, through the SNVS power-key
++ * ingress. The mouse, in absolute window coordinates, touches the panel
++ * while its left button is held; multi-touch slots 0 and 1 (QMP "mtt")
++ * are two fingers. Contacts are reported once per event batch that puts a
++ * finger down or lifts one, then every 10 ms like a scanning controller:
++ * HP releases every finger after 100 ms without a report (0x803a3460).
++ * HP's end of read clears the GPIO edge latch, then unmasks IRQ 99
++ * (0x803a3630): a report raised during a read loses its edge, and a line
++ * left high makes no other, so touch died for good. Each report makes its
++ * own edge, and one not read yet is sent again.
++ * Matrix positions: Lefony-OS keymap.inc (row << 4 | column). */
++#define PRIME_HOST_ON 0xff
++#define PRIME_HOST_SNVS_PWRKEY 0x020cc0fc
++#define PRIME_HOST_TOUCH_MS 10
++static const struct {
++    QKeyCode code;
++    uint8_t key;
++} prime_host_keys[] = {
++    { Q_KEY_CODE_ESC, 0x46 },         /* Esc */
++    { Q_KEY_CODE_BACKSPACE, 0x20 },   /* Del */
++    { Q_KEY_CODE_DELETE, 0x20 },
++    { Q_KEY_CODE_RET, 0x70 },         /* Enter */
++    { Q_KEY_CODE_KP_ENTER, 0x70 },
++    { Q_KEY_CODE_0, 0x11 }, { Q_KEY_CODE_KP_0, 0x11 },
++    { Q_KEY_CODE_1, 0x55 }, { Q_KEY_CODE_KP_1, 0x55 },
++    { Q_KEY_CODE_2, 0x67 }, { Q_KEY_CODE_KP_2, 0x67 },
++    { Q_KEY_CODE_3, 0x66 }, { Q_KEY_CODE_KP_3, 0x66 },
++    { Q_KEY_CODE_4, 0x65 }, { Q_KEY_CODE_KP_4, 0x65 },
++    { Q_KEY_CODE_5, 0x64 }, { Q_KEY_CODE_KP_5, 0x64 },
++    { Q_KEY_CODE_6, 0x63 }, { Q_KEY_CODE_KP_6, 0x63 },
++    { Q_KEY_CODE_7, 0x62 }, { Q_KEY_CODE_KP_7, 0x62 },
++    { Q_KEY_CODE_8, 0x61 }, { Q_KEY_CODE_KP_8, 0x61 },
++    { Q_KEY_CODE_9, 0x50 }, { Q_KEY_CODE_KP_9, 0x50 },
++    { Q_KEY_CODE_DOT, 0x56 }, { Q_KEY_CODE_KP_DECIMAL, 0x56 },
++    { Q_KEY_CODE_COMMA, 0x60 },
++    { Q_KEY_CODE_KP_ADD, 0x15 },
++    { Q_KEY_CODE_MINUS, 0x14 }, { Q_KEY_CODE_KP_SUBTRACT, 0x14 },
++    { Q_KEY_CODE_KP_MULTIPLY, 0x13 },
++    { Q_KEY_CODE_SLASH, 0x12 }, { Q_KEY_CODE_KP_DIVIDE, 0x12 },
++    { Q_KEY_CODE_SPC, 0x16 },
++    { Q_KEY_CODE_UP, 0x54 }, { Q_KEY_CODE_DOWN, 0x45 },
++    { Q_KEY_CODE_LEFT, 0x17 }, { Q_KEY_CODE_RIGHT, 0x71 },
++    { Q_KEY_CODE_SHIFT, 0x36 },       /* Shift */
++    { Q_KEY_CODE_CTRL, 0x23 },        /* Alpha */
++    { Q_KEY_CODE_HOME, 0x43 },        /* Home */
++    { Q_KEY_CODE_F1, 0x57 },          /* Help */
++    { Q_KEY_CODE_F2, 0x42 },          /* Symb */
++    { Q_KEY_CODE_F3, 0x41 },          /* Plot */
++    { Q_KEY_CODE_F4, 0x40 },          /* Num */
++    { Q_KEY_CODE_F5, 0x53 },          /* View */
++    { Q_KEY_CODE_F6, 0x52 },          /* Menu */
++    { Q_KEY_CODE_F7, 0x44 },          /* Apps */
++    { Q_KEY_CODE_F8, 0x51 },          /* CAS */
++    { Q_KEY_CODE_F9, 0x27 },          /* Toolbox */
++    { Q_KEY_CODE_F12, PRIME_HOST_ON },
++};
++
++static void prime_ilitek_host_report(PrimeIlitekState *s)
++{
++    s->host_linear = true;
++    s->host_changed = false;
++    s->host_unread = true;
++    s->touching = s->host_down[0] || s->host_down[1];
++    s->move_step = s->move_steps = 0;
++    prime_ilitek_build_packet(s);
++    qemu_set_irq(s->irq, 0);
++    qemu_set_irq(s->irq, 1);
++    timer_mod(s->host_timer, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) +
++                             PRIME_HOST_TOUCH_MS);
++}
++
++static void prime_ilitek_host_tick(void *opaque)
++{
++    PrimeIlitekState *s = opaque;
++
++    if (s->host_down[0] || s->host_down[1] || s->host_unread) {
++        prime_ilitek_host_report(s);
++    }
++}
++
++static void prime_host_key(QemuInputKeyEvent *key)
++{
++    int code = qemu_input_linux_to_qcode(key->key);
++    unsigned i, k;
++
++    for (i = 0; i < ARRAY_SIZE(prime_host_keys); i++) {
++        if (prime_host_keys[i].code != code) {
++            continue;
++        }
++        k = prime_host_keys[i].key;
++        if (k == PRIME_HOST_ON) {
++            address_space_stl_le(&address_space_memory, PRIME_HOST_SNVS_PWRKEY,
++                                 key->down, MEMTXATTRS_UNSPECIFIED, NULL);
++        } else if (prime_gpio_keypad) {
++            prime_kpp_write(prime_gpio_keypad, 0x8,
++                            (key->down ? 0x8000 : 0) | (k >> 4) << 8 | (k & 15),
++                            2);
++        }
++        return;
++    }
++}
++
++static void prime_host_axis(PrimeIlitekState *s, int i, InputMoveEvent *move)
++{
++    if (move->axis == INPUT_AXIS_X) {
++        s->host_x[i] = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
++                                             INPUT_EVENT_ABS_MAX, 0, 319);
++    } else if (move->axis == INPUT_AXIS_Y) {
++        s->host_y[i] = qemu_input_scale_axis(move->value, INPUT_EVENT_ABS_MIN,
++                                             INPUT_EVENT_ABS_MAX, 0, 239);
++    }
++}
++
++static void prime_host_input_event(DeviceState *dev, QemuConsole *src,
++                                   QemuInputEvent *evt)
++{
++    PrimeIlitekState *s = PRIME_ILITEK(dev);
++    InputMultiTouchEvent *mtt;
++    InputBtnEvent *btn;
++
++    switch (evt->type) {
++    case INPUT_EVENT_KIND_KEY:
++        prime_host_key(&evt->key);
++        break;
++    case INPUT_EVENT_KIND_BTN:
++        btn = &evt->btn;
++        if (btn->button == INPUT_BUTTON_LEFT && btn->down != s->host_down[0]) {
++            s->host_down[0] = btn->down;
++            s->host_changed = true;
++        }
++        break;
++    case INPUT_EVENT_KIND_ABS:
++        prime_host_axis(s, 0, &evt->abs);
++        break;
++    case INPUT_EVENT_KIND_MTT:
++        mtt = &evt->mtt;
++        if (mtt->slot < 0 || mtt->slot > 1) {
++            break;
++        }
++        if (mtt->type == INPUT_MULTI_TOUCH_TYPE_DATA) {
++            InputMoveEvent move = { .axis = mtt->axis, .value = mtt->value };
++
++            prime_host_axis(s, mtt->slot, &move);
++        } else if (mtt->type != INPUT_MULTI_TOUCH_TYPE_UPDATE) {
++            s->host_down[mtt->slot] = mtt->type == INPUT_MULTI_TOUCH_TYPE_BEGIN;
++            s->host_changed = true;
++        }
++        break;
++    default:
++        break;
++    }
++}
++
++static void prime_host_input_sync(DeviceState *dev)
++{
++    PrimeIlitekState *s = PRIME_ILITEK(dev);
++
++    if (s->host_changed) {
++        prime_ilitek_host_report(s);
++    }
++}
++
++static const QemuInputHandler prime_host_input = {
++    .name = "HP Prime G2 keys and touch",
++    .mask = INPUT_EVENT_MASK_KEY | INPUT_EVENT_MASK_BTN | INPUT_EVENT_MASK_ABS |
++            INPUT_EVENT_MASK_MTT,
++    .event = prime_host_input_event,
++    .sync = prime_host_input_sync,
++};
++
++static void prime_ilitek_realize(DeviceState *dev, Error **errp)
++{
++    PrimeIlitekState *s = PRIME_ILITEK(dev);
++
++    s->host_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL,
++                                 prime_ilitek_host_tick, s);
++    qemu_input_handler_activate(qemu_input_handler_register(dev,
++                                                            &prime_host_input));
++}
++
+ static void prime_ilitek_init(Object *obj)
+ {
+     PrimeIlitekState *s = PRIME_ILITEK(obj);
+@@ -2070,6 +2283,8 @@
+     s->start_x = s->start_y = s->end_x = s->end_y = 0;
+     s->move_step = s->move_steps = 0;
+     timer_del(s->move_timer);
++    timer_del(s->host_timer);
++    s->host_unread = false;
+     qemu_set_irq(s->irq, 0);
+     prime_ilitek_build_packet(s);
+     memcpy(s->reply, s->packet, PRIME_ILITEK_PACKET_BYTES);
+@@ -2169,6 +2384,7 @@
+     DeviceClass *dc = DEVICE_CLASS(oc);
+     I2CSlaveClass *ic = I2C_SLAVE_CLASS(oc);
+     dc->vmsd = &prime_ilitek_vmstate;
++    dc->realize = prime_ilitek_realize;
+     device_class_set_legacy_reset(dc, prime_ilitek_reset);
+     object_class_property_add(oc, "host-x1", "uint16",
+                               prime_ilitek_get_coord, prime_ilitek_set_coord,

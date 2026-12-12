@@ -1,0 +1,368 @@
+#!/bin/sh
+# AppRun of Emu_G2_Linux's AppImage (build.sh), on the model of CK_Linux's.
+#
+#   Emu_G2_Linux-*.AppImage [--nand NAME] [prime.sh's options]   the calculator
+#   Emu_G2_Linux-*.AppImage --update SOURCE [--nand NAME]
+#                         installs or updates HP's firmware without a window
+#   Emu_G2_Linux-*.AppImage --install     the menu entry and the USB link
+#   Emu_G2_Linux-*.AppImage --uninstall   takes them away
+#   Emu_G2_Linux-*.AppImage --version     its version and commit
+#
+# The calculators (NAND), firmwares, runs and settings are kept in
+# ~/.local/share/emu-g2-linux (EMU_G2_LINUX_DATA). With no calculator yet,
+# the window asks for HP's firmware.
+#
+# The USB link plugs the calculator into the PC as a real G2 (ck-linux sees
+# it; files dropped on the window go to it): a virtual USB device, an HID
+# gadget on the dummy_hcd module, that a systemd service prepares at boot
+# and gives to the user (systeme/gadget.sh), and two udev rules (/dev/hidg*
+# for the bridge, the G2's hidraw for ck-linux and the sending: CK_Linux's
+# 70-hp-prime.rules, when no rule names the G2 yet). It is the one of the
+# repository's systeme/installer.sh: where that one is installed, it is
+# used as it is. It needs systemd and dummy_hcd for the running kernel.
+#
+# The first run offers what is missing (the menu entry, the USB link); a
+# "no" is kept (~/.config/emu-g2-linux/appimage) and not asked again;
+# --install still does it. The root part goes through pkexec (the
+# desktop's password dialog), or sudo, in a terminal or with a password
+# dialog (zenity, kdialog), or su in a terminal (as_root); root cannot read the
+# AppImage's mount: the files are copied to a temporary folder first.
+#
+# Its messages go to ~/.local/share/emu-g2-linux/emu-g2-linux.log when there
+# is no terminal.
+
+here=${APPDIR:-$(dirname "$(readlink -f "$0")")}
+self=${APPIMAGE:-}
+me=${APPIMAGE:-$0}
+share=$here/usr/share/emu-g2-linux
+datahome=${XDG_DATA_HOME:-$HOME/.local/share}
+conf=${XDG_CONFIG_HOME:-$HOME/.config}/emu-g2-linux
+state=$conf/appimage
+menu=$datahome/applications/emu-g2-linux-appimage.desktop
+icon=$datahome/icons/hicolor/scalable/apps/emu-g2-linux-appimage.svg
+
+export EMU_G2_LINUX_DATA=${EMU_G2_LINUX_DATA:-$datahome/emu-g2-linux}
+export EMU_G2_LINUX_FRONT=$here/usr/bin/prime-arm-front
+export EMU_G2_LINUX_QEMU=$here/usr/bin/qemu-system-arm
+export EMU_G2_LINUX_APPARENCE=$share/apparence
+# EMU_G2_LINUX_GADGET: for the tests only
+gadget=${EMU_G2_LINUX_GADGET:-/sys/kernel/config/usb_gadget/prime_emu_arm}
+gadget_lib=/usr/local/lib/prime-emu-arm
+unit=prime-emu-arm-gadget@.service
+user=$(id -un)
+export LEFONY_DIR=$share/lefony
+
+case ${LC_ALL:-${LC_MESSAGES:-${LANG:-}}} in
+fr*) fr=1 ;;
+*) fr=0 ;;
+esac
+
+# the English text, then the French one
+t() { if [ $fr = 1 ]; then printf '%s' "$2"; else printf '%s' "$1"; fi; }
+
+graphic() { [ -n "${DISPLAY:-}" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; }
+has() { command -v "$1" >/dev/null 2>&1; }
+term() { [ -t 0 ] && [ -t 1 ]; }
+
+# a message: in the terminal, else in a dialog, else on stderr
+say() {
+    if term; then
+        printf '%s\n' "$1"
+    elif graphic && has zenity; then
+        zenity --info --no-wrap --title=Emu_G2_Linux --text="$1" 2>/dev/null
+    elif graphic && has kdialog; then
+        kdialog --title Emu_G2_Linux --msgbox "$1" 2>/dev/null
+    else
+        printf 'Emu_G2_Linux: %s\n' "$1" >&2
+    fi
+}
+
+# a question: 0 yes, 1 no, 2 no way to ask
+ask() {
+    if term; then
+        printf '%s [o/N] ' "$1"
+        read -r a || return 1
+        case $a in [oOyY]*) return 0 ;; *) return 1 ;; esac
+    elif graphic && has zenity; then
+        zenity --question --no-wrap --title=Emu_G2_Linux --text="$1" 2>/dev/null
+    elif graphic && has kdialog; then
+        kdialog --title Emu_G2_Linux --yesno "$1" 2>/dev/null
+    else
+        return 2
+    fi
+}
+
+answer() { [ -f "$state" ] && sed -n "s/^$1=//p" "$state" | tail -n 1; }
+keep() { mkdir -p "$conf" && echo "$1=$2" >>"$state"; }
+
+# the Exec= of the menu entry: the AppImage's path, quoted as the desktop
+# entry specification wants it
+exec_line() {
+    printf '"%s"' "$(printf '%s' "$self" |
+        sed -e 's/\\/\\\\\\\\/g' -e 's/"/\\\\"/g' -e 's/`/\\\\`/g' \
+            -e 's/\$/\\\\$/g' -e 's/%/%%/g')"
+}
+
+menu_install() {
+    mkdir -p "$(dirname "$menu")" "$(dirname "$icon")"
+    cp "$here/emu-g2-linux.svg" "$icon"
+    {
+        grep -v '^Exec=\|^Icon=' "$here/emu-g2-linux.desktop"
+        printf 'Exec=%s\nTryExec=%s\nIcon=emu-g2-linux-appimage\n' \
+            "$(exec_line)" "$self"
+        printf 'X-Emu-G2-Linux-AppImage=%s\n' "$self"
+    } >"$menu.new"
+    mv "$menu.new" "$menu"
+    has update-desktop-database &&
+        update-desktop-database "$(dirname "$menu")" 2>/dev/null
+    return 0
+}
+
+menu_remove() {
+    rm -f "$menu" "$icon"
+    has update-desktop-database &&
+        update-desktop-database "$(dirname "$menu")" 2>/dev/null
+    return 0
+}
+
+# ---- the USB link ------------------------------------------------------------
+
+# the gadget is there and the user's: the bridge can plug the calculator in
+usb_ready() { [ -w "$gadget/UDC" ]; }
+
+# what the link needs: systemd running, dummy_hcd for the running kernel
+usb_possible() {
+    { [ -d /run/systemd/system ] && has systemctl; } || return 1
+    [ -d /sys/module/dummy_hcd ] && return 0
+    k=$(uname -r)
+    for d in "/lib/modules/$k" "/usr/lib/modules/$k"; do
+        [ -d "$d" ] && find "$d" -name 'dummy_hcd.ko*' 2>/dev/null | grep -q . &&
+            return 0
+    done
+    return 1
+}
+
+# a rule of udev names the HP Prime G2 (03f0:2441): CK_Linux's or the
+# distribution's, under any name
+g2_rule() {
+    for d in /etc/udev/rules.d /run/udev/rules.d /usr/lib/udev/rules.d \
+             /lib/udev/rules.d /usr/local/lib/udev/rules.d; do
+        for f in "$d"/*.rules; do
+            [ -f "$f" ] && grep -qi '03f0' "$f" && grep -q '2441' "$f" &&
+                return 0
+        done
+    done
+    return 1
+}
+
+# runs script $1 as root: its status, 126 the user said no, else no way to be
+# root. Its first line leaves a "started" file beside it: without that file
+# root was refused (sudo: wrong password, or a user who is not a sudoer, as
+# on a Debian with a root account), and the next way is tried; with it,
+# nothing is run twice. In a terminal: sudo, pkexec (the desktop's dialog),
+# su. Else: pkexec, sudo with a password dialog.
+as_root() {
+    started=$(dirname "$1")/started
+    if term && has sudo; then
+        sudo /bin/sh "$1"
+        r=$?
+        [ ! -e "$started" ] || return $r
+        say "$(t 'sudo did not give the administrator rights: another way is tried.' \
+            "sudo n'a pas donné les droits d'administrateur : essai d'une autre façon.")"
+    fi
+    if graphic && has pkexec; then
+        pkexec /bin/sh "$1"
+        r=$?
+        # 126: dialog dismissed; 127: no polkit agent, or not allowed
+        { [ ! -e "$started" ] && [ $r != 126 ]; } || return $r
+    fi
+    if term; then
+        has su || return 1
+        say "$(t "Password of the root account (su); Enter alone to give up:" \
+            "Mot de passe du compte root (su) ; Entrée seule pour renoncer :")"
+        su root -c "/bin/sh '$1'"
+        return $?
+    fi
+    if graphic && has sudo && { has zenity || has kdialog; }; then
+        pass=$(dirname "$1")/askpass
+        {
+            echo '#!/bin/sh'
+            if has zenity; then
+                printf 'exec zenity --password --title=Emu_G2_Linux 2>/dev/null\n'
+            else
+                printf 'exec kdialog --title Emu_G2_Linux --password "%s" 2>/dev/null\n' \
+                    "$(t 'Password (sudo):' 'Mot de passe (sudo) :')"
+            fi
+        } >"$pass"
+        chmod 700 "$pass"
+        SUDO_ASKPASS=$pass sudo -A /bin/sh "$1"
+        return $?
+    fi
+    return 1
+}
+
+# $1 install or remove: the service, its script and the rules, as root
+usb_do() {
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/emu-g2-linux-usb.XXXXXX") || return 1
+    chmod 755 "$tmp"
+    cp "$share/systeme/gadget.sh" "$share/systeme/$unit" \
+        "$share/udev/71-prime-emu-arm.rules" "$share/udev/70-hp-prime.rules" "$tmp/"
+    chmod 644 "$tmp"/*
+    service="prime-emu-arm-gadget@$user.service"
+    {
+        echo ": >'$tmp/started'"
+        echo 'set -e'
+        if [ "$1" = install ]; then
+            echo "install -D -m 755 '$tmp/gadget.sh' $gadget_lib/gadget.sh"
+            echo "install -D -m 644 '$tmp/$unit' /etc/systemd/system/$unit"
+            echo "install -D -m 644 '$tmp/71-prime-emu-arm.rules' /etc/udev/rules.d/71-prime-emu-arm.rules"
+            g2_rule ||
+                echo "install -D -m 644 '$tmp/70-hp-prime.rules' /etc/udev/rules.d/70-hp-prime.rules"
+            echo 'udevadm control --reload-rules || true'
+            echo 'systemctl daemon-reload'
+            echo "systemctl enable --now '$service'"
+            echo 'udevadm trigger --subsystem-match=hidraw --action=change || true'
+        else
+            echo "systemctl disable --now '$service' || true"
+            echo "rm -f /etc/systemd/system/$unit /etc/udev/rules.d/71-prime-emu-arm.rules"
+            echo "rm -f $gadget_lib/gadget.sh"
+            echo "rmdir $gadget_lib 2>/dev/null || true"
+            echo 'systemctl daemon-reload'
+            echo 'udevadm control --reload-rules || true'
+        fi
+    } >"$tmp/do.sh"
+    as_root "$tmp/do.sh"
+    r=$?
+    rm -rf "$tmp"
+    return $r
+}
+
+usb_install() {
+    if usb_do install && usb_ready; then
+        keep usb installed
+        say "$(t 'The USB link is installed: the calculator is plugged into the PC when it runs.' \
+            'Le lien USB est installé : la calculatrice est branchée au PC quand elle tourne.')"
+        return 0
+    fi
+    say "$(t "The USB link is not installed. To install it later:
+  $me --install" \
+        "Le lien USB n'est pas installé. Pour l'installer plus tard :
+  $me --install")"
+    return 1
+}
+
+# the scripts that install the firmware are Python (3.7 or later)
+python_ok() {
+    has python3 && python3 -c 'import sys; sys.exit(sys.version_info < (3, 7))' \
+        2>/dev/null
+}
+
+case ${1:-} in
+--version)
+    echo "Emu_G2_Linux $(cat "$share/VERSION") ($(cat "$share/COMMIT" 2>/dev/null || echo '?'))"
+    exit 0
+    ;;
+--install)
+    [ -n "$self" ] || { say "$(t 'Only from the AppImage.' "Seulement depuis l'AppImage.")"; exit 1; }
+    menu_install
+    if usb_ready; then
+        say "$(t 'Emu_G2_Linux is in the applications menu; its USB link is already there.' \
+            "Emu_G2_Linux est dans le menu des applications ; son lien USB est déjà en place.")"
+    elif usb_possible; then
+        usb_install
+    else
+        say "$(t 'Emu_G2_Linux is in the applications menu. No USB link: it needs systemd and the dummy_hcd module, which this system lacks.' \
+            "Emu_G2_Linux est dans le menu des applications. Pas de lien USB : il faut systemd et le module dummy_hcd, qui manquent à ce système.")"
+    fi
+    exit 0
+    ;;
+--uninstall)
+    menu_remove
+    # the link goes only if this AppImage installed it (not the repository)
+    if [ "$(answer usb)" = installed ]; then
+        if usb_do remove; then
+            keep usb removed
+        else
+            say "$(t "The USB link stays: /etc/systemd/system/$unit" \
+                "Le lien USB reste : /etc/systemd/system/$unit")"
+        fi
+    fi
+    exit 0
+    ;;
+esac
+
+if ! python_ok; then
+    say "$(t 'Emu_G2_Linux needs Python 3 (3.7 or later), to install the firmware: install the python3 package of your distribution.' \
+        'Emu_G2_Linux a besoin de Python 3 (3.7 ou plus), pour installer le firmware : installez le paquet python3 de votre distribution.')"
+    exit 1
+fi
+
+if [ "${1:-}" = --update ]; then
+    [ $# -ge 2 ] || { echo "usage: $me --update SOURCE [--nand NAME]" >&2; exit 2; }
+    src=$2
+    shift 2
+    exec "$share/scripts/maj.sh" "$@" "$src"
+fi
+
+# a calculator already open: a second window on the same memory is refused
+# (prime.sh holds the lock; it refuses too, for two starts at the same time)
+nand=usine
+[ "${1:-}" != --nand ] || nand=${2:-usine}
+lock=$EMU_G2_LINUX_DATA/nand/$nand.verrou
+if [ -e "$lock" ] &&
+    ! python3 "$share/scripts/verrou.py" 9>>"$lock"; then
+    say "$(t 'This calculator is already open in another window.' \
+        'Cette calculatrice est déjà ouverte dans une autre fenêtre.')"
+    exit 1
+fi
+
+# the first run: what is missing, asked once
+if [ -n "$self" ] && [ -f "$menu" ]; then
+    # the AppImage moved: its menu entry follows it
+    grep -qxF "X-Emu-G2-Linux-AppImage=$self" "$menu" || menu_install
+fi
+want_menu=0 want_usb=0
+[ -n "$self" ] && [ ! -f "$menu" ] && [ "$(answer menu)" != no ] && want_menu=1
+! usb_ready && [ -z "$(answer usb)" ] && usb_possible && want_usb=1
+if [ $want_menu = 1 ] || [ $want_usb = 1 ]; then
+    q=$(t 'Emu_G2_Linux: first run.' 'Emu_G2_Linux : premier lancement.')
+    [ $want_menu = 1 ] && q="$q
+
+$(t '• Add Emu_G2_Linux to the applications menu' \
+     '• Ajouter Emu_G2_Linux au menu des applications')"
+    [ $want_usb = 1 ] && q="$q
+
+$(t '• Install the USB link: the calculator plugged into the PC as a real
+  G2 (ck-linux sees it, files dropped on the window go to it); the
+  administrator password is asked' \
+     "• Installer le lien USB : la calculatrice branchée au PC comme une vraie
+  G2 (ck-linux la voit, les fichiers déposés sur la fenêtre y partent) ;
+  le mot de passe administrateur est demandé")"
+    q="$q
+
+$(t 'Do it now?' 'Le faire maintenant ?')"
+    ask "$q"
+    case $? in
+    0)
+        [ $want_menu = 1 ] && menu_install
+        [ $want_usb = 1 ] && { usb_install || keep usb no; }
+        ;;
+    1)
+        [ $want_menu = 1 ] && keep menu no
+        [ $want_usb = 1 ] && keep usb no
+        say "$(t "Not done. Later: $me --install" \
+            "Rien n'est fait. Plus tard : $me --install")"
+        ;;
+    esac
+fi
+if usb_ready; then
+    export EMU_G2_LINUX_USB=on
+else
+    export EMU_G2_LINUX_USB=off
+fi
+
+mkdir -p "$EMU_G2_LINUX_DATA"
+if [ -t 2 ]; then
+    exec "$share/scripts/prime.sh" "$@"
+fi
+exec "$share/scripts/prime.sh" "$@" >>"$EMU_G2_LINUX_DATA/emu-g2-linux.log" 2>&1

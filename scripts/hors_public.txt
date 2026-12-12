@@ -1,0 +1,4 @@
+CLAUDE.md
+docs
+tools
+scripts/hpapp_schemas.py

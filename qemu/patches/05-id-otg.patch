@@ -1,0 +1,30 @@
+--- a/hw/arm/fsl-imx6ul.c
++++ b/hw/arm/fsl-imx6ul.c
+@@ -593,8 +593,16 @@
+             usbdev = SYS_BUS_DEVICE(qdev_new(TYPE_PRIME_G2_USBOTG));
+             sysbus_realize_and_unref(usbdev, &error_abort);
+             sysbus_mmio_map(usbdev, 1, FSL_IMX6UL_USBO2_USBMISC_ADDR);
+-            qdev_connect_gpio_out_named(DEVICE(usbdev), "cable", 0,
+-                qdev_get_gpio_in(DEVICE(&s->gpio[0]), 0));
++            /*
++             * prime_emu32_arm: GPIO1_IO00 is the OTG ID pin, held high by
++             * the board's pull-up (reset_psr below) unless an OTG host
++             * cable grounds it, which a PC cable never does: "cable" 0 no
++             * longer drives it. GPIO1_IO03 is VBUS. HP's USB task
++             * (0x803a45d8) reads both: 1/1 is a PC, 0/0 an OTG cable. With
++             * both low when unplugged, it retried host mode forever and the
++             * idle task never reached its WFI: the vCPU thread stayed at
++             * 100 % of a host core (2026-11-11).
++             */
+             qdev_connect_gpio_out_named(DEVICE(&s->src), "rom-downloader", 0,
+                 qdev_get_gpio_in_named(DEVICE(usbdev),
+                                        "rom-downloader", 0));
+@@ -795,6 +803,8 @@
+         /* Prime I2C1/2 external pull-ups: GPIO recovery probes must see idle
+          * high SDA/SCL while the pads are inputs. Bus transfers use I2C. */
+         s->gpio[0].reset_psr |= 0xf0000000u;
++        /* prime_emu32_arm: the OTG ID pull-up (GPIO1_IO00), see the USB. */
++        s->gpio[0].reset_psr |= BIT(0);
+     }
+ 
+     /*

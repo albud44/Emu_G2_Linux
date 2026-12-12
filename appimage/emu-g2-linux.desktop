@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Emu_G2_Linux
+GenericName=HP Prime G2 emulator
+GenericName[fr]=Émulateur HP Prime G2
+Comment=The HP Prime G2's own firmware in QEMU (firmware from Moravia, not included)
+Comment[fr]=Le firmware de la HP Prime G2 dans QEMU (firmware de Moravia, non fourni)
+Exec=emu-g2-linux
+Icon=emu-g2-linux
+Terminal=false
+Categories=Education;Emulator;
+StartupNotify=true
+StartupWMClass=prime-arm-front

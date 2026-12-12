@@ -1,0 +1,76 @@
+diff --git a/target/arm/cpu.c b/target/arm/cpu.c
+index 787e4dc..1d52e39 100644
+--- a/target/arm/cpu.c
++++ b/target/arm/cpu.c
+@@ -2491,6 +2491,7 @@ static const Property arm_cpu_properties[] = {
+                         mp_affinity, ARM64_AFFINITY_INVALID),
+     DEFINE_PROP_INT32("node-id", ARMCPU, node_id, CPU_UNSET_NUMA_NODE_ID),
+     DEFINE_PROP_INT32("core-count", ARMCPU, core_count, -1),
++    DEFINE_PROP_UINT32("idle-pc", ARMCPU, idle_pc, 0),
+     /* True to default to the backward-compat old CNTFRQ rather than 1Ghz */
+     DEFINE_PROP_BOOL("backcompat-cntfrq", ARMCPU, backcompat_cntfrq, false),
+     DEFINE_PROP_BOOL("backcompat-pauth-default-use-qarma5", ARMCPU,
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index c0492c8..e62dbc0 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1073,6 +1073,13 @@ struct ArchCPU {
+      */
+     int32_t core_count;
+ 
++    /*
++     * prime_emu32_arm: "idle-pc", a Thumb address in the guest's idle loop
++     * that spins without WFI (0 = off). Executing it halts the vCPU like a
++     * WFI placed right after it, until the next interrupt.
++     */
++    uint32_t idle_pc;
++
+     /* The instance init functions for implementation-specific subclasses
+      * set these fields to specify the implementation-dependent values of
+      * various constant registers and reset values of non-constant
+diff --git a/target/arm/tcg/translate.c b/target/arm/tcg/translate.c
+index 055f3c5..534be31 100644
+--- a/target/arm/tcg/translate.c
++++ b/target/arm/tcg/translate.c
+@@ -6344,6 +6344,7 @@ static void arm_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+     uint32_t condexec, core_mmu_idx;
+ 
+     dc->isar = &cpu->isar;
++    dc->idle_pc = cpu->idle_pc;
+     dc->condjmp = 0;
+     dc->pc_save = dc->base.pc_first;
+     dc->aarch64 = false;
+@@ -6766,6 +6767,20 @@ static void thumb_tr_translate_insn(DisasContextBase *dcbase, CPUState *cpu)
+         gen_exception_insn(dc, 0, EXCP_INVSTATE, syn_uncategorized());
+     }
+ 
++    /*
++     * prime_emu32_arm: the HP G2 firmware's idle task only reaches its WFI
++     * when its USB task is idle; with the PC cable plugged in it spins, and
++     * the vCPU thread took a whole host core. At idle-pc, end the TB as if
++     * a WFI followed the insn: the loop goes on after the next interrupt.
++     */
++    if (unlikely(dc->idle_pc) && dc->pc_curr == dc->idle_pc
++        && dc->base.is_jmp == DISAS_NEXT && !dc->condjmp
++        && !dc->condexec_mask && !dc->ss_active
++        && !(tb_cflags(dc->base.tb) & CF_SINGLE_STEP)) {
++        gen_update_pc(dc, curr_insn_len(dc));
++        dc->base.is_jmp = DISAS_WFI;
++    }
++
+     arm_post_translate_insn(dc);
+ 
+     /* Thumb is a variable-length ISA.  Stop translation when the next insn
+diff --git a/target/arm/tcg/translate.h b/target/arm/tcg/translate.h
+index a3d0315..ec2cf50 100644
+--- a/target/arm/tcg/translate.h
++++ b/target/arm/tcg/translate.h
+@@ -128,6 +128,8 @@ typedef struct DisasContext {
+      * single-step support).
+      */
+     bool ss_active;
++    /* prime_emu32_arm: ARMCPU idle-pc */
++    uint32_t idle_pc;
+     bool pstate_ss;
+     /* True if the insn just emitted was a load-exclusive instruction
+      * (necessary for syndrome information for single step exceptions),

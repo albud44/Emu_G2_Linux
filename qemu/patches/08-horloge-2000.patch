@@ -1,0 +1,101 @@
+diff --git a/include/hw/misc/imx7_snvs.h b/include/hw/misc/imx7_snvs.h
+--- a/include/hw/misc/imx7_snvs.h
++++ b/include/hw/misc/imx7_snvs.h
+@@ -46,6 +46,8 @@
+ 
+     uint64_t tick_offset;
+     uint64_t hp_tick_offset;
++    uint64_t rtc_epoch;        /* LPSRTC counts the seconds since it */
++    bool rtc_localtime;        /* ... of the host's local time */
+     uint64_t lpcr;
+     uint32_t lpgpr;
+     uint32_t hplr;
+diff --git a/hw/misc/imx7_snvs.c b/hw/misc/imx7_snvs.c
+--- a/hw/misc/imx7_snvs.c
++++ b/hw/misc/imx7_snvs.c
+@@ -17,6 +17,7 @@
+ #include "qemu/timer.h"
+ #include "migration/vmstate.h"
+ #include "hw/core/irq.h"
++#include "hw/core/qdev-properties.h"
+ #include "hw/misc/imx7_snvs.h"
+ #include "qemu/cutils.h"
+ #include "qemu/module.h"
+@@ -333,7 +334,6 @@
+ {
+     SysBusDevice *sd = SYS_BUS_DEVICE(obj);
+     IMX7SNVSState *s = IMX7_SNVS(obj);
+-    struct tm tm;
+ 
+     memory_region_init_io(&s->mmio, obj, &imx7_snvs_ops, s,
+                           TYPE_IMX7_SNVS, 0x1000);
+@@ -342,13 +342,43 @@
+     sysbus_init_irq(sd, &s->irq);
+     sysbus_init_irq(sd, &s->alarm_irq);
+ 
+-    qemu_get_timedate(&tm, 0);
+-    s->tick_offset = mktimegm(&tm) -
+-        qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
+     s->hp_alarm_timer = timer_new_ns(rtc_clock, imx7_snvs_alarm, s);
+     s->hp_periodic_timer = timer_new_ns(rtc_clock, imx7_snvs_periodic, s);
+ }
+ 
++/*
++ * LPSRTC starts at the time of day (-rtc base, rtc-localtime), counted from
++ * rtc-epoch, in 32768 Hz ticks like the counter it is added to (the seconds
++ * were added to the ticks). The HP Prime G2 firmware counts from
++ * 2000-01-01: with the Unix count it showed 2056 for 2026 (2026-11-30).
++ * After realize: the properties are set.
++ */
++static void imx7_snvs_realize(DeviceState *dev, Error **errp)
++{
++    IMX7SNVSState *s = IMX7_SNVS(dev);
++    struct tm tm;
++    int64_t secs;
++
++    qemu_get_timedate(&tm, 0);
++    secs = mktimegm(&tm);
++    if (s->rtc_localtime) {
++        time_t t = secs;
++        struct tm lt;
++
++        if (localtime_r(&t, &lt)) {
++            secs = mktimegm(&lt);
++        }
++    }
++    s->tick_offset = (uint64_t)(secs - (int64_t)s->rtc_epoch) * RTC_FREQ -
++        muldiv64(qemu_clock_get_ns(rtc_clock), RTC_FREQ,
++                 NANOSECONDS_PER_SECOND);
++}
++
++static const Property imx7_snvs_properties[] = {
++    DEFINE_PROP_UINT64("rtc-epoch", IMX7SNVSState, rtc_epoch, 0),
++    DEFINE_PROP_BOOL("rtc-localtime", IMX7SNVSState, rtc_localtime, false),
++};
++
+ static void imx7_snvs_finalize(Object *obj)
+ {
+     IMX7SNVSState *s = IMX7_SNVS(obj);
+@@ -362,6 +392,8 @@
+     DeviceClass *dc = DEVICE_CLASS(klass);
+ 
+     device_class_set_legacy_reset(dc, imx7_snvs_reset);
++    dc->realize = imx7_snvs_realize;
++    device_class_set_props(dc, imx7_snvs_properties);
+     dc->vmsd = &vmstate_imx7_snvs;
+     dc->desc  = "i.MX7 Secure Non-Volatile Storage Module";
+ }
+diff --git a/hw/arm/mcimx6ul-evk.c b/hw/arm/mcimx6ul-evk.c
+--- a/hw/arm/mcimx6ul-evk.c
++++ b/hw/arm/mcimx6ul-evk.c
+@@ -130,6 +130,10 @@
+          * Keep the captured board profile out of the generic EVK. */
+         qdev_prop_set_uint32(DEVICE(&s->src), "boot-mode1", 0x00000893);
+         qdev_prop_set_uint32(DEVICE(&s->src), "boot-mode2", 0x02000001);
++        /* The HP firmware counts its clock from 2000-01-01 and shows it as
++         * it is, like a calculator set by hand: the local time. */
++        qdev_prop_set_uint64(DEVICE(&s->snvs), "rtc-epoch", 946684800);
++        qdev_prop_set_bit(DEVICE(&s->snvs), "rtc-localtime", true);
+     }
+     qdev_realize(DEVICE(s), NULL, &error_fatal);
+ 
